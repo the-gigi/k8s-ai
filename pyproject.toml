@@ -9,7 +9,7 @@ dependencies = [
     "uvicorn",
     "kubernetes>=35.0.0",
     "pyyaml>=6.0.3",
-    "fastapi>=0.135.3",
+    "fastapi>=0.136.0",
     "structlog>=25.5.0",
 ]
 

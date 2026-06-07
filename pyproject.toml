@@ -10,7 +10,7 @@ dependencies = [
     "kubernetes>=35.0.0",
     "pyyaml>=6.0.3",
     "fastapi>=0.135.3",
-    "structlog>=25.5.0",
+    "structlog>=26.1.0",
 ]
 
 [project.scripts]

@@ -5,7 +5,7 @@ requires-python = ">=3.10"
 dependencies = [
     "openai",
     "sh",
-    "a2a-sdk[http-server]>=0.3,<1",  # 1.x removed a2a.client.helpers and changed the server API
+    "a2a-sdk[http-server]>=1.4.1,<2",  # 1.x removed a2a.client.helpers and changed the server API
     "uvicorn",
     "kubernetes>=35.0.0",
     "pyyaml>=6.0.3",

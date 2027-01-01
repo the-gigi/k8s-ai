@@ -105,7 +105,7 @@ session_b = create_session(api_key_b, "prod-cluster", kubeconfig_b)
 
 ## Test Automation
 
-The `test_a2a_client.py` demonstrates automated session and server management:
+The `a2a_client_example.py` demonstrates automated session and server management:
 
 1. **Checks if server is running** - starts it if needed
 2. **Reads API key** from `keys.json`

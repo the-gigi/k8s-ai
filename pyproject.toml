@@ -5,13 +5,20 @@ requires-python = ">=3.10"
 dependencies = [
     "openai",
     "sh",
-    "a2a-sdk[http-server]",
+    "a2a-sdk[http-server]>=0.3,<1",  # 1.x removed a2a.client.helpers and changed the server API
     "uvicorn",
     "kubernetes>=35.0.0",
     "pyyaml>=6.0.3",
     "fastapi>=0.135.3",
     "structlog>=25.5.0",
 ]
+
+[dependency-groups]
+dev = ["pytest>=8", "requests"]
+
+[tool.pytest.ini_options]
+testpaths = ["."]
+python_files = ["test_*.py"]
 
 [project.scripts]
 k8s-ai-cli = "k8s_ai.cli.main:main"
@@ -24,3 +31,5 @@ package = true
 name = "pypi"
 url = "https://pypi.org/simple"
 default = true
+[tool.setuptools.packages.find]
+include = ["k8s_ai*"]

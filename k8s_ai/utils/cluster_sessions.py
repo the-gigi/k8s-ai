@@ -1,7 +1,6 @@
 """Cluster session management for multi-cluster support."""
 
 import secrets
-import tempfile
 import yaml
 from datetime import datetime, timedelta
 from typing import Any, Optional
@@ -239,7 +238,7 @@ class ClusterSessionManager:
             if session.is_expired()
         ]
         for token in expired_tokens:
-            self.unregister_cluster(token)
+            self.delete_session(token)
 
 
 # Global session manager instance

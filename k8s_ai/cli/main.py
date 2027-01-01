@@ -24,7 +24,16 @@ def main():
     
     messages = [{'role': 'system', 'content': 'You are a Kubernetes expert ready to help'}]
     
-    while (user_input := input("👤 You: ")).lower() != 'exit':
+    while True:
+        try:
+            user_input = input("👤 You: ")
+        except (EOFError, KeyboardInterrupt):
+            print()
+            break
+        if user_input.strip().lower() == 'exit':
+            break
+        if not user_input.strip():
+            continue
         messages.append(dict(role="user", content=user_input))
         response = kubectl_executor.send_message(messages)
         print(f"🤖 AI: {response}\n----------")

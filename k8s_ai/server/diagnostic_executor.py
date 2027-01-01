@@ -11,6 +11,40 @@ from a2a.utils import new_agent_text_message
 from ..utils.cluster_sessions import session_manager
 
 
+IMAGE_PULL_REASONS = {"ImagePullBackOff", "ErrImagePull", "InvalidImageName", "ErrImageNeverPull"}
+CRASH_REASONS = {"CrashLoopBackOff", "RunContainerError", "CreateContainerError", "CreateContainerConfigError"}
+
+
+def container_problems(pod) -> list[dict]:
+    """Describe each container of a pod that is waiting or terminated with a reason."""
+    images = {c.name: c.image for c in (pod.spec.containers or [])}
+    problems = []
+    for status in pod.status.container_statuses or []:
+        state = status.state
+        if state and state.waiting and state.waiting.reason:
+            reason, message = state.waiting.reason, state.waiting.message
+        elif state and state.terminated and state.terminated.reason and state.terminated.exit_code:
+            reason, message = state.terminated.reason, state.terminated.message
+        else:
+            continue
+        problems.append({
+            "container": status.name,
+            "image": images.get(status.name, status.image),
+            "reason": reason,
+            "message": message or "",
+        })
+    return problems
+
+
+def is_unscheduled(pod) -> bool:
+    """A Pending pod is only a scheduling problem if the scheduler hasn't placed it."""
+    if pod.spec.node_name:
+        return False
+    return not any(
+        c.type == "PodScheduled" and c.status == "True" for c in pod.status.conditions or []
+    )
+
+
 class K8sDiagnosticExecutor(AgentExecutor):
     """Kubernetes Diagnostic Agent executor for A2A server with session-based cluster access."""
 
@@ -93,7 +127,6 @@ class K8sDiagnosticExecutor(AgentExecutor):
 
         try:
             # Collect comprehensive diagnostic data
-            diagnostic_data = {}
 
             # Pod analysis
             pods = k8s_client.list_pods(namespace)
@@ -132,6 +165,13 @@ class K8sDiagnosticExecutor(AgentExecutor):
                                 "severity": "high" if pod.status.phase == "Failed" else "medium",
                                 "description": f"Container {container_status.name} in pod {pod.metadata.name} is not ready"
                             })
+                    for problem in container_problems(pod):
+                        for issue in pod_issues:
+                            if issue["pod"] == pod.metadata.name and issue.get("container") == problem["container"]:
+                                issue["reason"] = problem["reason"]
+                                issue["image"] = problem["image"]
+                                if problem["message"]:
+                                    issue["description"] += f": {problem['reason']} ({problem['message']})"
 
                 # Pod-level issues
                 if pod.status.phase in ["Failed", "Pending"]:
@@ -178,8 +218,19 @@ class K8sDiagnosticExecutor(AgentExecutor):
             recommendations = []
             if failed_pods > 0:
                 recommendations.append(f"Investigate {failed_pods} failed pods - check logs and resource constraints")
-            if pending_pods > 0:
-                recommendations.append(f"Review {pending_pods} pending pods for scheduling issues")
+            image_pull = [i for i in pod_issues if i.get("reason") in IMAGE_PULL_REASONS]
+            crashing = [i for i in pod_issues if i.get("reason") in CRASH_REASONS]
+            for issue in image_pull:
+                recommendations.append(
+                    f"Pod {issue['pod']} can't pull image {issue['image']}: fix the image name/tag or registry credentials"
+                )
+            for issue in crashing:
+                recommendations.append(
+                    f"Container {issue['container']} in pod {issue['pod']} is failing ({issue['reason']}): check its logs and configuration"
+                )
+            unscheduled = [p for p in pods.items if p.status.phase == "Pending" and is_unscheduled(p)]
+            if unscheduled:
+                recommendations.append(f"Review {len(unscheduled)} unscheduled pending pods for scheduling issues")
             if event_summary["warnings"] > 5:
                 recommendations.append("High number of warning events detected - review cluster events")
             if not recommendations:
@@ -236,10 +287,16 @@ class K8sDiagnosticExecutor(AgentExecutor):
 
     async def check_resource_health(self, k8s_client, parameters: dict, namespace: str, session) -> dict:
         """Check resource health with detailed analysis."""
-        resource_type = parameters.get("resource_type", "pod")
+        resource_type = parameters.get("resource_type", "pod").strip().lower()
+        if resource_type.endswith("s"):
+            resource_type = resource_type[:-1]  # accept plurals: pods, deployments, nodes
 
         try:
-            if resource_type.lower() == "pod":
+            if resource_type == "deployment":
+                return self._deployment_health(k8s_client, namespace)
+            if resource_type == "node":
+                return self._node_health(k8s_client)
+            if resource_type == "pod":
                 pods = k8s_client.list_pods(namespace)
                 health_checks = []
                 issues_found = []
@@ -324,7 +381,7 @@ class K8sDiagnosticExecutor(AgentExecutor):
             else:
                 return {
                     "success": False,
-                    "error": f"Resource type '{resource_type}' not supported yet. Currently supports: pod"
+                    "error": f"Resource type '{resource_type}' not supported yet. Currently supports: pod, deployment, node"
                 }
 
         except Exception as e:
@@ -332,6 +389,75 @@ class K8sDiagnosticExecutor(AgentExecutor):
                 "success": False,
                 "error": f"Resource health check failed: {str(e)}"
             }
+
+    @staticmethod
+    def _health_result(resource_type: str, namespace: str | None, checks: list[dict], issues: list[dict],
+                       checks_performed: list[str], recommendations: list[str]) -> dict:
+        total = len(checks)
+        healthy = len([c for c in checks if c["healthy"]])
+        score = healthy / total if total else 1.0
+        status = "healthy" if score >= 0.9 else "degraded" if score >= 0.7 else "unhealthy"
+        data = {
+            "resource_type": resource_type,
+            "health_status": status,
+            "health_score": score,
+            "analysis": f"Resource health analysis for {total} {resource_type}s: {healthy} healthy, {len(issues)} issues detected",
+            "checks_performed": checks_performed,
+            "issues_found": issues,
+            "recommendations": recommendations if issues else ["Continue monitoring resource health"],
+            "cluster_data": {"total_resources": total, "healthy_resources": healthy, "issues_detected": len(issues)},
+            "detailed_checks": checks,
+            "confidence": 0.85,
+        }
+        if namespace is not None:
+            data["namespace"] = namespace
+        return {"success": True, "data": data}
+
+    def _deployment_health(self, k8s_client, namespace: str) -> dict:
+        checks, issues = [], []
+        for d in k8s_client.list_deployments(namespace).items:
+            desired = d.spec.replicas if d.spec.replicas is not None else 1
+            ready = d.status.ready_replicas or 0
+            available = d.status.available_replicas or 0
+            healthy = ready >= desired
+            checks.append({"deployment": d.metadata.name, "namespace": d.metadata.namespace,
+                           "desired": desired, "ready": ready, "available": available, "healthy": healthy})
+            if not healthy:
+                issues.append({"resource": d.metadata.name, "issue": "replicas_not_ready",
+                               "description": f"Only {ready}/{desired} replicas are ready"})
+            for cond in d.status.conditions or []:
+                if cond.type == "Progressing" and cond.reason == "ProgressDeadlineExceeded":
+                    issues.append({"resource": d.metadata.name, "issue": "rollout_stuck",
+                                   "description": cond.message or "Rollout exceeded its progress deadline"})
+        return self._health_result(
+            "deployment", namespace, checks, issues,
+            ["Ready vs desired replicas", "Rollout progress"],
+            ["Check the deployment's pods with kubernetes_resource_health resource_type=pod",
+             "Describe the deployment and its newest ReplicaSet for rollout errors"],
+        )
+
+    def _node_health(self, k8s_client) -> dict:
+        checks, issues = [], []
+        for node in k8s_client.list_nodes().items:
+            conditions = {c.type: c.status for c in node.status.conditions or []}
+            ready = conditions.get("Ready") == "True"
+            pressure = [t for t in ("MemoryPressure", "DiskPressure", "PIDPressure") if conditions.get(t) == "True"]
+            schedulable = not node.spec.unschedulable
+            healthy = ready and not pressure and schedulable
+            checks.append({"node": node.metadata.name, "ready": ready, "schedulable": schedulable,
+                           "pressure": pressure, "kubelet_version": node.status.node_info.kubelet_version,
+                           "healthy": healthy})
+            if not ready:
+                issues.append({"resource": node.metadata.name, "issue": "node_not_ready", "description": "Node is not Ready"})
+            for t in pressure:
+                issues.append({"resource": node.metadata.name, "issue": t.lower(), "description": f"Node reports {t}"})
+            if not schedulable:
+                issues.append({"resource": node.metadata.name, "issue": "cordoned", "description": "Node is cordoned (unschedulable)"})
+        return self._health_result(
+            "node", None, checks, issues,
+            ["Ready condition", "Memory/disk/PID pressure", "Schedulability"],
+            ["Describe unhealthy nodes for conditions and recent events", "Check kubelet status on NotReady nodes"],
+        )
 
     async def analyze_logs(self, k8s_client, parameters: dict, namespace: str, session) -> dict:
         """Analyze logs with pattern detection."""
@@ -341,10 +467,18 @@ class K8sDiagnosticExecutor(AgentExecutor):
         # For now, provide event-based log analysis since direct log access requires more setup
         try:
             events = k8s_client.get_events(namespace)
+            event_items = events.items
             log_patterns = {}
             error_summary = {"total_errors": 0, "critical_errors": 0, "warning_count": 0}
 
-            for event in events.items:
+            # A pod name as log_source: analyze only its events, plus its container logs
+            pod_logs = None
+            if log_source not in ("cluster-wide", "cluster", "all", ""):
+                event_items = [e for e in event_items if e.involved_object.name == log_source]
+                pod_logs = self._analyze_pod_logs(k8s_client, log_source, namespace)
+                error_summary["total_errors"] += pod_logs.get("error_lines", 0)
+
+            for event in event_items:
                 if event.type in ["Warning", "Error"]:
                     error_summary["warning_count" if event.type == "Warning" else "total_errors"] += 1
 
@@ -360,7 +494,8 @@ class K8sDiagnosticExecutor(AgentExecutor):
 
             analysis_text = f"Log analysis for {log_source} over {time_range}: "
             analysis_text += f"Found {error_summary['total_errors']} errors, {error_summary['warning_count']} warnings. "
-            analysis_text += f"Top patterns: {', '.join([f'{k}({v})' for k, v in sorted_patterns[:3]])}"
+            analysis_text += f"Top patterns: {', '.join([f'{k}({v})' for k, v in sorted_patterns[:3]]) or 'none'}"
+            has_issues = any(error_summary.values())
 
             result = {
                 "success": True,
@@ -376,7 +511,8 @@ class K8sDiagnosticExecutor(AgentExecutor):
                         "Focus on patterns with highest occurrence",
                         "Check pod logs for detailed error messages",
                         "Review resource constraints for failing operations"
-                    ] if error_summary["total_errors"] > 0 else ["No significant issues in log patterns"],
+                    ] if has_issues else ["No significant issues in log patterns"],
+                    **({"pod_logs": pod_logs} if pod_logs is not None else {}),
                     "confidence": 0.75,
                     "investigation_type": "log_pattern_analysis"
                 }
@@ -390,6 +526,35 @@ class K8sDiagnosticExecutor(AgentExecutor):
                 "error": f"Log analysis failed: {str(e)}"
             }
 
+    @staticmethod
+    def _analyze_pod_logs(k8s_client, pod_name: str, namespace: str, tail_lines: int = 200) -> dict:
+        """Scan the tail of each container's logs for error lines."""
+        try:
+            pod = k8s_client.get_pod(pod_name, namespace)
+        except Exception as e:
+            return {"pod": pod_name, "available": False, "error": f"Cannot read pod: {e}"}
+        containers = []
+        total_errors = 0
+        for container in pod.spec.containers or []:
+            try:
+                text = k8s_client.get_pod_logs(pod_name, namespace, container=container.name, tail_lines=tail_lines)
+            except Exception as e:
+                # e.g. the container never started because its image can't be pulled
+                reason = getattr(e, "reason", None) or str(e)
+                containers.append({"container": container.name, "available": False, "error": str(reason)[:300]})
+                continue
+            lines = (text or "").splitlines()
+            errors = [line for line in lines if re.search(r"\b(error|fatal|panic|exception|traceback)\b", line, re.I)]
+            total_errors += len(errors)
+            containers.append({
+                "container": container.name,
+                "available": True,
+                "lines_scanned": len(lines),
+                "error_lines": len(errors),
+                "last_errors": errors[-5:],
+            })
+        return {"pod": pod_name, "available": True, "error_lines": total_errors, "containers": containers}
+
     async def generate_fix_recommendations(self, k8s_client, parameters: dict, namespace: str, session) -> dict:
         """Generate actionable fix recommendations based on cluster analysis."""
         issue_type = parameters.get("issue_type", "general")
@@ -399,18 +564,83 @@ class K8sDiagnosticExecutor(AgentExecutor):
             # Collect current cluster state for context
             pods = k8s_client.list_pods(namespace)
             events = k8s_client.get_events(namespace)
+            pod_items = pods.items
+            event_items = events.items
+            if resource_name:
+                pod_items = [p for p in pod_items if p.metadata.name == resource_name]
+                event_items = [e for e in event_items if e.involved_object.name == resource_name]
 
             # Analyze current issues
-            pending_pods = [p for p in pods.items if p.status.phase == "Pending"]
-            failed_pods = [p for p in pods.items if p.status.phase == "Failed"]
-            warning_events = [e for e in events.items if e.type in ["Warning", "Error"]]
+            all_pending = [p for p in pod_items if p.status.phase == "Pending"]
+            pending_pods = [p for p in all_pending if is_unscheduled(p)]
+            container_failures = [
+                (pod, problem) for pod in pod_items for problem in container_problems(pod)
+            ]
+            failed_pods = [p for p in pod_items if p.status.phase == "Failed"]
+            warning_events = [e for e in event_items if e.type in ["Warning", "Error"]]
 
             # Generate specific recommendations based on findings
             fix_recommendations = []
-            kubectl_commands = []
             preventive_measures = []
 
-            # Analyze pending pods with deep root cause investigation
+            # Containers that can't pull their image
+            image_pull_failures = [(p, c) for p, c in container_failures if c["reason"] in IMAGE_PULL_REASONS]
+            if image_pull_failures:
+                first_pod, first = image_pull_failures[0]
+                fix_recommendations.append({
+                    "issue": "Image pull failures",
+                    "severity": "high",
+                    "description": f"{len(image_pull_failures)} containers can't pull their image",
+                    "detailed_analysis": [
+                        {"pod_name": p.metadata.name, "container": c["container"], "image": c["image"],
+                         "reason": c["reason"], "message": c["message"]}
+                        for p, c in image_pull_failures
+                    ],
+                    "root_causes": [
+                        "The image name or tag doesn't exist in the registry",
+                        "The registry is private and the pod has no (or wrong) imagePullSecrets",
+                        "The node can't reach the registry",
+                    ],
+                    "immediate_actions": [
+                        f"Point {first['container']} at an image that exists (it uses {first['image']})",
+                        "If the image is private, add imagePullSecrets to the pod or its service account",
+                        "Recreate the pod (or roll out its controller) after fixing the image",
+                    ],
+                    "kubectl_commands": [
+                        f"kubectl describe pod {first_pod.metadata.name} -n {namespace}",
+                        f"kubectl get events -n {namespace} --field-selector involvedObject.name={first_pod.metadata.name}",
+                        f"kubectl get pod {first_pod.metadata.name} -n {namespace} -o jsonpath='{{.spec.containers[*].image}}'",
+                    ],
+                })
+
+            # Containers that crash or can't start
+            crash_failures = [(p, c) for p, c in container_failures if c["reason"] in CRASH_REASONS]
+            if crash_failures:
+                first_pod, first = crash_failures[0]
+                fix_recommendations.append({
+                    "issue": "Containers crashing or failing to start",
+                    "severity": "high",
+                    "description": f"{len(crash_failures)} containers are crashing or can't start",
+                    "detailed_analysis": [
+                        {"pod_name": p.metadata.name, "container": c["container"], "reason": c["reason"], "message": c["message"]}
+                        for p, c in crash_failures
+                    ],
+                    "root_causes": [
+                        "The application exits with an error",
+                        "A missing ConfigMap, Secret or environment variable",
+                        "Resource limits too low (OOMKilled)",
+                    ],
+                    "immediate_actions": [
+                        "Read the container's current and previous logs",
+                        "Check referenced ConfigMaps and Secrets exist",
+                    ],
+                    "kubectl_commands": [
+                        f"kubectl logs {first_pod.metadata.name} -c {first['container']} -n {namespace} --previous",
+                        f"kubectl describe pod {first_pod.metadata.name} -n {namespace}",
+                    ],
+                })
+
+            # Analyze unscheduled pending pods with deep root cause investigation
             if pending_pods:
                 # Deep analysis of each pending pod
                 pending_analysis = []
@@ -587,8 +817,8 @@ class K8sDiagnosticExecutor(AgentExecutor):
             ]
 
             # Generate summary
-            total_issues = len(pending_pods) + len(failed_pods) + len(scheduling_events)
-            severity = "high" if failed_pods else "medium" if pending_pods else "low"
+            total_issues = len(pending_pods) + len(failed_pods) + len(scheduling_events) + len(container_failures)
+            severity = "high" if failed_pods or container_failures else "medium" if pending_pods else "low"
 
             result = {
                 "success": True,
@@ -602,9 +832,13 @@ class K8sDiagnosticExecutor(AgentExecutor):
                     "analysis_status": "completed",
                     "summary": f"Generated {len(fix_recommendations)} fix recommendations for {total_issues} identified issues",
                     "overall_severity": severity,
+                    "issue_type": issue_type,
+                    "resource_name": resource_name,
                     "cluster_health": {
-                        "total_pods": len(pods.items),
-                        "pending_pods": len(pending_pods),
+                        "total_pods": len(pod_items),
+                        "pending_pods": len(all_pending),
+                        "unscheduled_pods": len(pending_pods),
+                        "container_failures": len(container_failures),
                         "failed_pods": len(failed_pods),
                         "warning_events": len(warning_events)
                     },
@@ -686,7 +920,7 @@ Your message: """ + user_message
 
                 await event_queue.enqueue_event(new_agent_text_message(response))
             else:
-                response = f"I'm a Kubernetes diagnostic agent. I can help troubleshoot cluster issues using diagnostic skills.\n\n"
+                response = "I'm a Kubernetes diagnostic agent. I can help troubleshoot cluster issues using diagnostic skills.\n\n"
                 response += f"Your message: {user_message}\n\n"
                 response += "To use diagnostic skills, format your request like:\n"
                 response += "kubernetes_diagnose_issue: session_token=your-token, issue_description=your issue description\n\n"

@@ -46,6 +46,20 @@ Example with a kind cluster:
 uv run k8s-ai-cli --context kind-k8s-ai
 ```
 
+## Testing
+
+The integration tests run against a local kind cluster and a running server. `testdata/broken-web.yaml` is a deliberately broken pod (its image tag doesn't exist, so it stays in `ImagePullBackOff`); the tests apply it and check that every skill diagnoses it correctly.
+
+```shell
+kind create cluster --name k8s-ai
+./create_readonly_kubeconfig.sh kind-k8s-ai      # read-only service account + /tmp/k8s-ai-readonly-kubeconfig.yaml
+export K8S_AI_API_KEY=$(uv run k8s-ai-server --generate-key --client-name tests | grep -o 'sk-k8sai-[^ ]*')
+uv run k8s-ai-server --host localhost --auth-key "$K8S_AI_API_KEY" &
+uv run pytest
+```
+
+Without a reachable server the integration tests are skipped and only the unit tests run. `K8S_AI_CONTEXT`, `K8S_AI_KUBECONFIG`, `K8S_AI_URL` and `K8S_AI_ADMIN_URL` override the defaults (see `conftest.py`). The tests only create the broken pod in `kind-*` contexts.
+
 ## A2A Server Mode
 
 Run as an A2A server to expose kubectl capabilities to other AI agents:
@@ -277,7 +291,7 @@ async with httpx.AsyncClient() as client:
 export K8S_AI_API_KEY="sk-k8sai-dashboard-abc123xyz"
 
 # Test with the included script
-uv run python test_a2a_client.py
+uv run python a2a_client_example.py
 ```
 
 #### Using A2A Python Client

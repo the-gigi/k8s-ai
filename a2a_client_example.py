@@ -1,5 +1,13 @@
 #!/usr/bin/env python3
-"""Test script for modern A2A client with authentication and automated session management."""
+"""Example A2A client: registers a cluster with a read-only kubeconfig and asks k8s-ai a question.
+
+    ./create_readonly_kubeconfig.sh kind-k8s-ai
+    K8S_AI_API_KEY=... uv run python a2a_client_example.py
+
+Starts k8s-ai-server (with K8S_AI_API_KEY) if it isn't running, and stops it afterwards.
+K8S_AI_CONTEXT (default kind-k8s-ai) names the cluster; K8S_AI_KUBECONFIG (default
+/tmp/k8s-ai-readonly-kubeconfig.yaml) is the read-only kubeconfig k8s-ai gets.
+"""
 
 import asyncio
 import os
@@ -9,6 +17,8 @@ import json
 import subprocess
 import time
 import signal
+import sys
+from pathlib import Path
 from a2a.client import ClientFactory, ClientConfig
 from a2a.client.helpers import create_text_message_object
 from a2a.types import AgentCard, Role
@@ -16,6 +26,20 @@ from a2a.types import AgentCard, Role
 # Global state for server management
 server_process = None
 server_started_by_test = False
+
+CONTEXT = os.getenv("K8S_AI_CONTEXT", "kind-k8s-ai")
+READONLY_KUBECONFIG = os.getenv("K8S_AI_KUBECONFIG", "/tmp/k8s-ai-readonly-kubeconfig.yaml")
+
+
+def get_api_key() -> str | None:
+    """K8S_AI_API_KEY, else the newest key in keys.json."""
+    if key := os.getenv("K8S_AI_API_KEY"):
+        return key
+    try:
+        keys = json.load(open("keys.json"))["api_keys"]
+    except (FileNotFoundError, KeyError, json.JSONDecodeError):
+        return None
+    return max(keys, key=lambda k: k.get("created", ""))["key"] if keys else None
 
 
 class AuthInterceptorClient(httpx.AsyncClient):
@@ -65,18 +89,12 @@ class AuthInterceptorClient(httpx.AsyncClient):
 
 
 def get_kubeconfig():
-    """Get current kubeconfig as YAML string."""
-    try:
-        result = subprocess.run(
-            ["kubectl", "config", "view", "--minify", "--raw"],
-            capture_output=True,
-            text=True,
-            check=True
-        )
-        return result.stdout
-    except subprocess.CalledProcessError as e:
-        print(f"Error getting kubeconfig: {e}")
+    """Read the read-only kubeconfig that k8s-ai will use (never your admin credentials)."""
+    path = Path(READONLY_KUBECONFIG)
+    if not path.exists():
+        print(f"❌ {path} not found. Run: ./create_readonly_kubeconfig.sh {CONTEXT}")
         return None
+    return path.read_text()
 
 
 def create_session(api_key: str, admin_api_url: str = "http://localhost:9998") -> dict:
@@ -84,17 +102,7 @@ def create_session(api_key: str, admin_api_url: str = "http://localhost:9998") -
     Create a new session for the current cluster.
     Multiple agents can have separate sessions for the same cluster.
     """
-    # Get current context name
-    try:
-        result = subprocess.run(
-            ["kubectl", "config", "current-context"],
-            capture_output=True,
-            text=True,
-            check=True
-        )
-        context_name = result.stdout.strip()
-    except subprocess.CalledProcessError:
-        context_name = "default"
+    context_name = CONTEXT
 
     print(f"Creating new session for cluster '{context_name}'...")
 
@@ -111,7 +119,6 @@ def create_session(api_key: str, admin_api_url: str = "http://localhost:9998") -
         json={
             "cluster_name": context_name,
             "kubeconfig": kubeconfig,
-            "context": context_name,
             "ttl_hours": 1.0  # Short TTL for testing
         }
     )
@@ -119,7 +126,7 @@ def create_session(api_key: str, admin_api_url: str = "http://localhost:9998") -
     if response.status_code == 200:
         data = response.json()
         if data.get("success"):
-            print(f"✅ Session created. Token: {data['session_token'][:30]}...")
+            print(f"✅ Session created. Token: {data['session_token'][:20]}...")
             return data
         else:
             print(f"❌ Session creation failed: {data.get('error')}")
@@ -131,7 +138,7 @@ def create_session(api_key: str, admin_api_url: str = "http://localhost:9998") -
 
 def cleanup_session(api_key: str, session_token: str, admin_api_url: str = "http://localhost:9998"):
     """Delete session from Admin API."""
-    print(f"\nCleaning up session {session_token[:30]}...")
+    print(f"\nCleaning up session {session_token[:20]}...")
 
     response = requests.delete(
         f"{admin_api_url}/sessions/{session_token}",
@@ -186,23 +193,11 @@ def ensure_server(force_restart: bool = False) -> bool:
 
     print("🚀 Starting k8s-ai server...")
 
-    # Get current context
-    try:
-        result = subprocess.run(
-            ["kubectl", "config", "current-context"],
-            capture_output=True,
-            text=True,
-            check=True
-        )
-        context_name = result.stdout.strip()
-    except subprocess.CalledProcessError:
-        print("❌ Failed to get current kubectl context")
-        return False
-
     # Start the server
     try:
         server_process = subprocess.Popen(
-            ["uv", "run", "k8s-ai-server", "--context", context_name],
+            [sys.executable, "-m", "k8s_ai.server.main", "--host", "localhost"]
+            + (["--auth-key", get_api_key()] if get_api_key() else []),
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True
@@ -254,15 +249,14 @@ async def query_k8s():
     # Ensure server is running
     ensure_server()
 
-    # Get API key from keys.json
-    api_key = json.load(open("keys.json"))["api_keys"][0]["key"]
+    api_key = get_api_key()
     if not api_key:
-        print("❌ No API key found in keys.json")
+        print("❌ Set K8S_AI_API_KEY or generate a key into keys.json")
         print("Generate a key with: uv run k8s-ai-server --generate-key --client-name 'test-client'")
         cleanup_server()
         return
 
-    print(f"Using API key: {api_key[:20]}...")
+    print(f"Using API key: {api_key[:8]}...")
 
     # Create a new session
     session_info = create_session(api_key)

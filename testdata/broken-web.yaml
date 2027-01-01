@@ -1,0 +1,13 @@
+# Deliberately broken test workload: the image tag doesn't exist, so the pod stays
+# Pending in ImagePullBackOff. The integration tests expect k8s-ai to diagnose exactly that.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: broken-web
+  namespace: default
+  labels:
+    run: broken-web
+spec:
+  containers:
+    - name: broken-web
+      image: nginx:does-not-exist-1.0

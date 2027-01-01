@@ -1,6 +1,6 @@
 version: 2
 updates:
-  - package-ecosystem: "pip"
+  - package-ecosystem: "uv"  # updates uv.lock together with pyproject.toml
     directory: "/"
     schedule:
       interval: "weekly"

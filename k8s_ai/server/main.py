@@ -14,7 +14,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.applications import Starlette
 from starlette.middleware.base import BaseHTTPMiddleware
-from starlette.routing import Route, Mount
+from starlette.routing import Mount
 from a2a.server.apps import A2AStarletteApplication
 from a2a.server.request_handlers import DefaultRequestHandler
 from a2a.server.tasks import InMemoryTaskStore
@@ -26,7 +26,6 @@ from a2a.types import (
 
 from .diagnostic_executor import K8sDiagnosticExecutor
 from ..admin.admin_api import create_admin_app
-from ..utils.cluster_sessions import session_manager
 
 logger = logging.getLogger(__name__)
 
@@ -234,12 +233,20 @@ def main():
     diagnostic_skill = AgentSkill(
         id='kubernetes_diagnostics',
         name='Kubernetes Diagnostics',
-        description='Perform read-only Kubernetes cluster diagnostics, troubleshooting, and health analysis with detailed insights',
+        description=(
+            'Perform read-only Kubernetes cluster diagnostics, troubleshooting, and health analysis. '
+            'Send one line: "<skill>: session_token=<token>, param=value, ..." (no commas inside values). '
+            'session_token is required in every call; get one from the admin API (POST /sessions). Skills: '
+            'kubernetes_diagnose_issue (issue_description, namespace; namespace=all covers every namespace); '
+            'kubernetes_resource_health (resource_type: pod, deployment or node; namespace); '
+            'kubernetes_analyze_logs (log_source: a pod name or cluster-wide, time_range, namespace); '
+            'kubernetes_fix_recommendations (issue_type, resource_name, namespace).'
+        ),
         tags=['kubernetes', 'diagnostics', 'troubleshooting', 'monitoring', 'health'],
         examples=[
             'kubernetes_diagnose_issue: session_token=session-abc123, issue_description=pods not starting in default namespace',
             'kubernetes_resource_health: session_token=session-abc123, resource_type=pod, namespace=default',
-            'kubernetes_analyze_logs: session_token=session-abc123, log_source=cluster-wide, time_range=2h',
+            'kubernetes_analyze_logs: session_token=session-abc123, log_source=broken-web, time_range=2h, namespace=default',
             'kubernetes_fix_recommendations: session_token=session-abc123, issue_type=pending_pods, namespace=default'
         ]
     )
@@ -303,13 +310,13 @@ def main():
     # Mount admin API on separate port - we'll start it separately
     main_app = Starlette(routes=routes)
 
-    print(f"Starting k8s-ai A2A Diagnostic Server...")
+    print("Starting k8s-ai A2A Diagnostic Server...")
     print(f"  • A2A Protocol Server: http://{args.host}:{args.port}/")
     print(f"  • Admin API Server: http://{args.host}:{args.admin_port}/")
     if args.context:
         print(f"  • Default Kubernetes context: {args.context} (deprecated)")
     else:
-        print(f"  • Using session-based cluster management")
+        print("  • Using session-based cluster management")
     print(f"  • Agent card: http://{args.host}:{args.port}/.well-known/agent.json")
 
     async def start_servers():

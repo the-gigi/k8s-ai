@@ -1,10 +1,9 @@
 """Kubernetes client utilities for dynamic cluster access."""
 
-import base64
 import tempfile
 from typing import Any
 
-from kubernetes import client, config
+from kubernetes import client
 from kubernetes.client.api_client import ApiClient
 from kubernetes.client.configuration import Configuration
 
@@ -109,6 +108,18 @@ class DynamicKubernetesClient:
             return core_v1.list_pod_for_all_namespaces()
 
         return core_v1.list_namespaced_pod(namespace)
+
+    def list_deployments(self, namespace: str | None = None) -> client.V1DeploymentList:
+        """List deployments in namespace or across all namespaces if namespace='all'."""
+        namespace = namespace or self.credentials.namespace
+        apps_v1 = self.get_apps_v1_api()
+        if namespace and namespace.lower() == "all":
+            return apps_v1.list_deployment_for_all_namespaces()
+        return apps_v1.list_namespaced_deployment(namespace)
+
+    def list_nodes(self) -> client.V1NodeList:
+        """List cluster nodes."""
+        return self.get_core_v1_api().list_node()
 
     def get_pod_logs(
         self,

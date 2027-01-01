@@ -3,6 +3,7 @@
 import logging
 from typing import Dict, Any
 
+from kubernetes.client import VersionApi
 from fastapi import FastAPI, HTTPException, Depends, Security
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from pydantic import BaseModel
@@ -80,10 +81,10 @@ def create_admin_app(api_key_manager=None) -> FastAPI:
             if session:
                 try:
                     k8s_client = session.get_k8s_client()
-                    # Simple connectivity test
-                    version_info = k8s_client.get_api_client().api_version
+                    # Simple connectivity test: fetch the server version
+                    version_info = VersionApi(k8s_client.get_api_client()).get_code()
                     connectivity_status = "connected"
-                    connectivity_message = f"Successfully connected to Kubernetes API"
+                    connectivity_message = f"Successfully connected to Kubernetes API ({version_info.git_version})"
                 except Exception as e:
                     connectivity_status = "warning"
                     connectivity_message = f"Registered but connectivity test failed: {str(e)}"

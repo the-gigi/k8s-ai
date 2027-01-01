@@ -19,6 +19,16 @@ uv sync
 
 # Usage
 
+## LLM Access
+
+The interactive CLI uses any OpenAI-compatible Chat Completions API, with [FreeAI](https://www.freeai.com/docs) (free, no credit card) as the default:
+
+- `OPENAI_API_KEY`: API key for the provider (a FreeAI token by default)
+- `K8S_AI_LLM_BASE_URL`: API base URL (default `https://www.freeai.com/api/v1`; use `https://api.openai.com/v1` for OpenAI)
+- `K8S_AI_LLM_MODEL`: model ID (default `auto/coding:free`)
+
+The A2A server's diagnostic skills call the Kubernetes API directly and don't need an LLM.
+
 ## CLI Mode (Interactive Chat)
 
 Run as an interactive command-line tool:

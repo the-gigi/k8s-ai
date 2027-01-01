@@ -19,3 +19,8 @@ k8s-ai-server = "k8s_ai.server.main:main"
 
 [tool.uv]
 package = true
+# Always resolve from public PyPI, overriding any user-level (e.g. corporate mirror) index
+[[tool.uv.index]]
+name = "pypi"
+url = "https://pypi.org/simple"
+default = true
